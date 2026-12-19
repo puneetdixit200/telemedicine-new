@@ -21,7 +21,12 @@ function errorHandler(err, req, res, next) {
     method: req.method
   });
 
-  if (req.isApi) return sendApiError(req, res, status, message, code);
+  // Keep internal diagnostics in server logs only.
+  if (req.isApi) {
+    return sendApiError(req, res, status,
+      status >= 500 ? 'Service temporarily unavailable. Please try again later.' : message,
+      status >= 500 ? 'INTERNAL_ERROR' : code);
+  }
 
   if (status >= 500) {
     return res.status(status).send('Unexpected error');
