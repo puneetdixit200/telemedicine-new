@@ -417,50 +417,40 @@ const doctorsController = {
   bulkUpdateSlots: async (req, res, next) => {
     try {
       const parsed = bulkSchema.safeParse(req.body);
+      const invalidRange = (error) => res.status(400).json({ ok: false, error });
       if (!parsed.success) {
-        const doctor = await prisma.user.findUnique({
-          where: { id: req.user.id },
-          include: { doctorProfile: true }
-        });
-        const slots = await prisma.slot.findMany({ where: { doctorId: req.user.id }, orderBy: { startAt: 'asc' }, take: 96 });
-        return res.status(400).render('doctor-slots', {
-          user: doctor || req.user,
-          slots,
-          error: 'Invalid input',
-          message: null,
-          callState: doctor?.doctorProfile?.callEnabled ? 'online' : 'offline',
-          statusMessage: doctor?.doctorProfile?.statusMessage || ''
-        });
+        return invalidRange('Choose a valid date and whole hours in IST, with the end after the start.');
       }
 
-      const { date, action } = parsed.data;
-
-      // Generate 15-min slots 09:00-17:00 IST by default.
-      const startHour = parsed.data.startHourUtc ? Number(parsed.data.startHourUtc) : 9;
-      const endHour = parsed.data.endHourUtc ? Number(parsed.data.endHourUtc) : 17;
-
-      const base = istHourOnDate(date, startHour);
-      const limit = istHourOnDate(date, endHour);
-
+      const { date, action, startHourUtc, endHourUtc } = parsed.data;
+      const base = istHourOnDate(date, startHourUtc);
+      const limit = istHourOnDate(date, endHourUtc);
+      const now = Date.now();
       const targets = [];
       for (let t = base.getTime(); t < limit.getTime(); t += 15 * 60 * 1000) {
-        targets.push(new Date(t));
+        if (t > now) targets.push(new Date(t));
       }
+      if (!targets.length) return invalidRange('Choose a time in the future.');
 
       const status = action === 'make_available' ? 'available' : 'busy';
-
-      await prisma.$transaction(
-        targets.map((startAt) =>
-          prisma.slot.upsert({
-            where: { doctorId_startAt: { doctorId: req.user.id, startAt } },
-            update: {
-              status: status,
-              appointment: status === 'busy' ? { disconnect: true } : undefined
-            },
-            create: { doctorId: req.user.id, startAt, status }
-          })
-        )
-      );
+      const doctorId = req.user.id;
+      // A concurrent booking claims the same row by changing its status.
+      // Keep the guard in the UPDATE itself and never disconnect an appointment.
+      const [, updated] = await prisma.$transaction([
+        prisma.slot.createMany({
+          data: targets.map((startAt) => ({ doctorId, startAt, status })),
+          skipDuplicates: true
+        }),
+        prisma.slot.updateMany({
+          where: {
+            doctorId,
+            startAt: { in: targets },
+            status: { in: ['available', 'busy'] },
+            appointment: null
+          },
+          data: { status }
+        })
+      ]);
 
       const slots = await prisma.slot.findMany({
         where: { doctorId: req.user.id, startAt: { gte: new Date() } },
@@ -475,7 +465,7 @@ const doctorsController = {
         user: doctor || req.user,
         slots,
         error: null,
-        message: 'Slots updated.',
+        message: updated.count < targets.length ? 'Booked slots were preserved. Only unbooked slots were updated.' : 'Slots updated.',
         callState: doctor?.doctorProfile?.callEnabled ? 'online' : 'offline',
         statusMessage: doctor?.doctorProfile?.statusMessage || ''
       });
