@@ -8508,7 +8508,7 @@ function DoctorSlotsPage() {
       setMessage(res.data?.error || res.data?.message || 'Unable to update slots.');
       return;
     }
-    setMessage('Slots updated.');
+    setMessage(res.data?.message || 'Slots updated.');
     reload();
   };
 
