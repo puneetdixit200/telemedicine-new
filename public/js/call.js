@@ -180,6 +180,7 @@ function persistChatTranslationSettings() {
 
 function updateTranslateLabel() {
   if (!btnTranslateToggle) return;
+  setControlActive(btnTranslateToggle, chatTranslationEnabled);
   setControlLabel(btnTranslateToggle, `Translate: ${chatTranslationEnabled ? 'On' : 'Off'}`);
 }
 
@@ -483,7 +484,10 @@ async function translateTextForChat(text, targetLanguage) {
   }
 
   const payload = await res.json();
-  const translated = String(payload?.result?.translatedText || sourceText).trim() || sourceText;
+  const translated = String(payload?.result?.translatedText || '').trim();
+  if (!payload?.ok || payload.fallbackUsed || !translated) {
+    throw new Error('translation_unavailable');
+  }
   translationCache.set(cacheKey, translated);
   return translated;
 }
@@ -674,12 +678,15 @@ function ensureSocket() {
     const incomingFromPeer = String(fromRole || '').toLowerCase() !== String(cfg.userRole || '').toLowerCase();
     if (!chatTranslationEnabled || !incomingFromPeer) return;
 
+    const target = chatTargetLanguage;
     try {
-      const translated = await translateTextForChat(message, chatTargetLanguage);
+      const translated = await translateTextForChat(message, target);
+      if (disposed || !chatTranslationEnabled || target !== chatTargetLanguage) return;
       if (translated && translated !== message) {
         appendChat(`[Translated ${chatTargetLanguage}] ${translated}`);
       }
     } catch (_err) {
+      if (disposed || !chatTranslationEnabled || target !== chatTargetLanguage) return;
       appendChat('[System] Translation unavailable. Showing original message only.');
     }
   });
@@ -1010,18 +1017,30 @@ btnCamera.addEventListener('click', () => {
 chatForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   const message = String(chatInput.value || '').trim();
-  if (!message) return;
+  if (!message || chatInput.readOnly) return;
 
+  const target = chatTargetLanguage;
+  const translate = chatTranslationEnabled;
   let outgoingMessage = message;
-  if (chatTranslationEnabled) {
+  if (translate) {
+    chatInput.readOnly = true;
     try {
-      outgoingMessage = await translateTextForChat(message, chatTargetLanguage);
+      outgoingMessage = await translateTextForChat(message, target);
     } catch (_err) {
-      appendChat('[System] Could not translate outgoing message. Sending original text.');
-      outgoingMessage = message;
+      if (disposed) return;
+      appendChat('[System] Translation failed. Message not sent. Retry or turn translation off to send the original.');
+      return;
+    } finally {
+      chatInput.readOnly = false;
     }
   }
 
+  if (disposed) return;
+  if (translate && (!chatTranslationEnabled || target !== chatTargetLanguage)) {
+    appendChat('[System] Translation settings changed. Message not sent. Please retry.');
+    return;
+  }
+  chatInput.value = '';
   ensureSocket()
     .emit('chat', { appointmentId: cfg.appointmentId, message: outgoingMessage })
     .catch((error) => {
@@ -1034,7 +1053,6 @@ chatForm.addEventListener('submit', async (e) => {
     appendChat(`[System] Sent in ${chatTargetLanguage}: ${outgoingMessage}`);
   }
 
-  chatInput.value = '';
 });
 
 if (btnTranslateToggle) {
@@ -1049,8 +1067,10 @@ if (btnTranslateToggle) {
 if (chatLanguageSelect) {
   chatLanguageSelect.addEventListener('change', () => {
     chatTargetLanguage = String(chatLanguageSelect.value || 'English').trim() || 'English';
+    chatTranslationEnabled = true;
     persistChatTranslationSettings();
-    appendChat(`[System] Target chat language set to ${chatTargetLanguage}.`);
+    updateTranslateLabel();
+    appendChat(`[System] Translation on for new messages in ${chatTargetLanguage}.`);
   });
 }
 
